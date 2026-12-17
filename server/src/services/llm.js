@@ -1,3 +1,5 @@
+import { buildInterviewBlueprint, normalizeStageList } from './interviewPlan.js'
+
 function stripJsonFences(raw) {
   const trimmed = String(raw || '').trim()
   const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i)
@@ -154,19 +156,14 @@ function fallbackImprove(resumeText) {
 }
 
 function fallbackQuestions(role, minutes) {
-  const count = clamp(Math.round((Number(minutes) || 20) / 5) + 1, 3, 8)
-  const cleanRole = role || 'Software Engineer'
-  const bank = [
-    `Tell me briefly about your background and why you are targeting this ${cleanRole} role.`,
-    'Walk me through the strongest project on your resume—what architecture choices did you own?',
-    'Tell me about a tough bug or production bottleneck you diagnosed and how you isolated the root cause.',
-    `Which core requirement of a ${cleanRole} role do you feel least battle-tested on, and how are you closing that gap?`,
-    'Describe a technical trade-off you had to make under a tight deadline.',
-    'Tell me about a time a teammate or reviewer disagreed with your approach. How did you resolve it?',
-    'How do you test, monitor, and verify your work before shipping to users?',
-    `What would you focus on in your first 30 days as a ${cleanRole}?`,
-  ]
-  return { questions: bank.slice(0, count) }
+  const blueprint = buildInterviewBlueprint(role, minutes)
+  const questions = blueprint.stages.map(s => s.fallbackQuestion)
+  return {
+    questions,
+    stages: normalizeStageList(blueprint, questions),
+    trackId: blueprint.trackId,
+    trackLabel: blueprint.trackLabel,
+  }
 }
 
 function fallbackFeedback({ role, turns, questions }) {
@@ -402,26 +399,46 @@ Return ONLY valid JSON with this exact shape:
 
     async generateInterviewQuestions(resumeText, { role, minutes }) {
       const trimmed = String(resumeText || '').slice(0, 10000)
-      const count = clamp(Math.round((Number(minutes) || 20) / 5) + 1, 3, 8)
+      const blueprint = buildInterviewBlueprint(role, minutes)
+      const stageSpec = blueprint.stages
+        .map((s, i) => `${i + 1}. [${s.label}] ${s.guidance}`)
+        .join('\n')
+
       const { data, source } = await chatJson({
-        system: `You are an experienced hiring manager interviewing a candidate for "${role}".
-Generate ${count} tailored interview questions grounded in their resume projects, skills, and role expectations. Mix resume deep-dives, technical problem-solving, and behavioral questions.
-Return ONLY valid JSON: { "questions": ["...", "..."] }`,
-        user: `Target role: ${role}\nDuration: ${minutes} minutes\n\nResume text:\n${trimmed || '(No resume text provided)'}`,
+        system: `You are an experienced hiring manager conducting a structured interview for a "${blueprint.role}" candidate (${blueprint.trackLabel} track).
+Generate EXACTLY ${blueprint.count} spoken interview questions that strictly follow these ordered stages (one question per stage, in exact order):
+${stageSpec}
+
+Rules:
+- Question 1 MUST be a warm Introduction question asking the candidate to introduce themselves and their background.
+- Every technical/role stage must be concrete, spoken-friendly (1-2 sentences, no code blocks), and tailored to "${blueprint.role}" and the candidate's resume when relevant.
+- Return ONLY valid JSON with an array of ${blueprint.count} strings: { "questions": ["...", "..."] }`,
+        user: `Target role: ${blueprint.role}\nDuration: ${blueprint.minutes} minutes\nRequired stage count: ${blueprint.count}\n\nResume text:\n${trimmed || '(No resume text provided)'}`,
         fallback: () => fallbackQuestions(role, minutes),
       })
 
+      const raw = Array.isArray(data.questions) ? data.questions.map(q => String(q || '').trim()).filter(Boolean) : []
+      const questions = blueprint.stages.map((stage, idx) => raw[idx] || stage.fallbackQuestion)
+
       return {
-        questions: Array.isArray(data.questions) && data.questions.length ? data.questions.map(String) : fallbackQuestions(role, minutes).questions,
+        questions,
+        stages: normalizeStageList(blueprint, questions),
+        trackId: blueprint.trackId,
+        trackLabel: blueprint.trackLabel,
         source,
       }
     },
 
     async nextInterviewTurn({ resumeText, role, minutes, questions, turns, questionIndex = 0 }) {
-      const planned = Array.isArray(questions) ? questions.map(String) : []
+      const blueprint = buildInterviewBlueprint(role, minutes)
+      const planned = Array.isArray(questions) && questions.length
+        ? questions.map(String)
+        : blueprint.stages.map(s => s.fallbackQuestion)
       const currentIdx = clamp(Math.floor(Number(questionIndex) || 0), 0, Math.max(0, planned.length - 1))
       const nextIdx = currentIdx + 1
       const nextPlanned = nextIdx < planned.length ? planned[nextIdx] : null
+      const currentStage = blueprint.stages[currentIdx]?.label || 'Interview'
+      const nextStage = nextPlanned ? (blueprint.stages[nextIdx]?.label || 'Next Round') : null
       const recentTurns = (Array.isArray(turns) ? turns : []).slice(-12)
       const transcriptText = recentTurns
         .map(t => `${t.speaker === 'interviewer' ? 'Interviewer' : 'Candidate'}: ${t.text}`)
@@ -430,38 +447,42 @@ Return ONLY valid JSON: { "questions": ["...", "..."] }`,
       const fallbackReply = () => {
         if (nextPlanned) {
           return {
-            reply: `Got it, thanks for explaining that. Let's move to the next area: ${nextPlanned}`,
+            reply: `Got it, thanks for sharing that. Let's move to the ${nextStage} round: ${nextPlanned}`,
             advanceQuestion: true,
             done: false,
+            currentStage,
+            nextStage,
           }
         }
         return {
           reply:
-            'Thanks for walking me through your experience today. That wraps up our questions—click End whenever you are ready to view your feedback report.',
+            'Thanks for walking me through everything today. That wraps up our structured interview—click End whenever you are ready to view your feedback report.',
           advanceQuestion: false,
           done: true,
+          currentStage,
+          nextStage: null,
         }
       }
 
       const { data, source } = await chatJson({
-        system: `You are Cove, a sharp, human-sounding technical interviewer conducting a ${minutes}-minute interview for a "${role}" candidate.
+        system: `You are Cove, a sharp, human-sounding technical interviewer conducting a structured ${minutes}-minute "${blueprint.role}" interview (${blueprint.trackLabel} track).
 Respond directly to what the candidate JUST said in 1 to 3 concise, natural spoken sentences (no markdown, no bullet lists, no emojis).
 Rules:
 - First, react briefly and specifically to what the candidate actually said in their last answer.
-- If their answer was vague, incomplete, or skipped trade-offs/metrics/concrete details, ask ONE focused follow-up question on that same topic and set "advanceQuestion": false, "done": false.
-- If their answer sufficiently covered the topic and there is a next planned question, smoothly transition and ask it, setting "advanceQuestion": true, "done": false.
-- If all planned topics are covered and no further follow-up is needed, give a brief warm closing remark telling them to click End for their feedback report, setting "advanceQuestion": false, "done": true.
+- If their answer was vague, incomplete, or skipped complexity/trade-offs/metrics/concrete details for the "${currentStage}" round, ask ONE focused follow-up question on that same topic and set "advanceQuestion": false, "done": false.
+- If their answer sufficiently covered the "${currentStage}" round and there is a next planned round ("${nextStage || 'none'}"), smoothly announce the transition into the ${nextStage || 'next'} round and ask the next planned question, setting "advanceQuestion": true, "done": false.
+- If all planned rounds are covered and no further follow-up is needed, give a brief warm closing remark telling them to click End for their feedback report, setting "advanceQuestion": false, "done": true.
 Return ONLY valid JSON:
 { "reply": "<1-3 spoken sentences>", "advanceQuestion": <boolean>, "done": <boolean> }`,
-        user: `Target role: ${role}
-Current question index: ${currentIdx + 1} of ${planned.length || 1}
-Next planned question if advancing: ${nextPlanned || '(None — all planned questions covered)'}
+        user: `Target role: ${blueprint.role}
+Current round: ${currentIdx + 1} of ${planned.length} (${currentStage})
+Next round if advancing: ${nextStage ? `${nextStage} — ${nextPlanned}` : '(None — all structured rounds covered)'}
 
 Resume excerpt:
 ${String(resumeText || '').slice(0, 5000) || '(No resume text provided)'}
 
-Planned questions:
-${planned.map((q, i) => `${i + 1}. ${q}`).join('\n')}
+Planned structured rounds:
+${planned.map((q, i) => `${i + 1}. [${blueprint.stages[i]?.label || 'Round'}] ${q}`).join('\n')}
 
 Conversation transcript so far:
 ${transcriptText || '(No turns yet)'}`,
@@ -472,17 +493,21 @@ ${transcriptText || '(No turns yet)'}`,
       const advanceQuestion = done ? false : Boolean(data.advanceQuestion && nextPlanned)
       const reply = String(data.reply || '').trim() || fallbackReply().reply
 
-      return { reply, advanceQuestion, done, source }
+      return { reply, advanceQuestion, done, currentStage, nextStage: advanceQuestion ? nextStage : null, source }
     },
 
     async evaluateInterview({ resumeText, role, minutes, questions, turns }) {
+      const blueprint = buildInterviewBlueprint(role, minutes)
       const transcriptText = (turns || [])
         .map(t => `${t.speaker === 'interviewer' ? 'Interviewer' : 'Candidate'}: ${t.text}`)
         .join('\n')
+      const labeledQuestions = (questions || []).map(
+        (q, i) => `${i + 1}. [${blueprint.stages[i]?.label || 'Round'}] ${q}`
+      )
 
       const { data, source } = await chatJson({
-        system: `You are a senior interviewer giving post-interview feedback for a "${role}" candidate.
-Evaluate the actual transcript honestly against the role and resume. If the transcript is very short or empty, note that clearly.
+        system: `You are a senior interviewer giving post-interview feedback for a "${role}" candidate (${blueprint.trackLabel} track).
+Evaluate the actual transcript honestly against each structured interview round (e.g., Introduction, DSA, OOP, Role-Specific, Behavioral) and the resume. If the transcript is very short or empty, note that clearly.
 Return ONLY valid JSON:
 {
   "overallScore": <integer 1-10>,
@@ -494,7 +519,7 @@ Return ONLY valid JSON:
     { "question": <string>, "assessment": <short evaluation>, "tip": <concrete coaching tip> }
   ]
 }`,
-        user: `Target role: ${role}\nPlanned duration: ${minutes} min\n\nResume excerpt:\n${String(resumeText || '').slice(0, 6000)}\n\nPlanned questions:\n${(questions || []).join('\n')}\n\nTranscript:\n${transcriptText || '(No spoken turns recorded)'}`,
+        user: `Target role: ${role}\nPlanned duration: ${minutes} min\n\nResume excerpt:\n${String(resumeText || '').slice(0, 6000)}\n\nStructured rounds & planned questions:\n${labeledQuestions.join('\n')}\n\nTranscript:\n${transcriptText || '(No spoken turns recorded)'}`,
         fallback: () => fallbackFeedback({ role, turns: turns || [], questions }),
       })
 

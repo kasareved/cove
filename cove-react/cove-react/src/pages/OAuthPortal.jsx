@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { useResume } from '../context/ResumeContext.jsx'
+import { safeReturnTo } from '../lib/api.js'
 
 const SAVED_GOOGLE_KEY = 'cove_google_accounts'
 
@@ -32,7 +33,7 @@ export default function OAuthPortal() {
   const [params] = useSearchParams()
 
   const pending = loc.state || getPendingAction() || {}
-  const returnTo = params.get('returnTo') || pending.returnTo || '/'
+  const returnTo = safeReturnTo(params.get('returnTo') || pending.returnTo)
 
   // Google Account Picker state
   const [accounts, setAccounts] = useState(() => loadSavedGoogleAccounts())

@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useResume } from '../context/ResumeContext.jsx'
+import { getStructuredStages } from '../lib/interviewPlan.js'
 
 const DURS = [10, 20, 30, 45]
 
@@ -205,6 +206,7 @@ export default function Setup() {
   }, [role])
 
   const showList = open && suggestions.length > 0
+  const planPreview = useMemo(() => getStructuredStages(role, minutes), [role, minutes])
 
   const pickRole = r => {
     setRole(r)
@@ -285,6 +287,16 @@ export default function Setup() {
               ))}
             </div>
           )}
+        </div>
+        <div className="plan-preview" aria-label="Structured interview rounds">
+          <span className="plan-preview-head">{planPreview.trackLabel} flow</span>
+          <div className="plan-chips">
+            {planPreview.stages.map((s, i) => (
+              <span className="plan-chip" key={`${s.id}-${i}`}>
+                <b>{i + 1}.</b> {s.label}
+              </span>
+            ))}
+          </div>
         </div>
         <button className="b p" style={{ marginTop: 18 }} disabled={!ready} onClick={begin}>
           Begin interview

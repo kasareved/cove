@@ -4,6 +4,7 @@ import { Room, RoomEvent, Track } from 'livekit-client'
 import Orb from '../components/Orb.jsx'
 import { useResume } from '../context/ResumeContext.jsx'
 import { callApi, DEMO, fmt, postJson } from '../lib/api.js'
+import { getStructuredStages } from '../lib/interviewPlan.js'
 
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
@@ -12,6 +13,7 @@ export default function Session() {
   const { file, resumeId, role, minutes, log, refreshHistory } = useResume()
   const nav = useNavigate()
   const [qs, setQs] = useState([])
+  const [stages, setStages] = useState([])
   const [qi, setQi] = useState(0)
   const [currentPrompt, setCurrentPrompt] = useState('')
   const [status, setStatus] = useState('Connecting interviewer…')
@@ -499,18 +501,19 @@ export default function Session() {
 
   useEffect(() => {
     alive.current = true
-    const n = Math.max(2, Math.round(minutes / 5))
-    const demoQs = DEMO.questions.slice(0, n).map(q => q.replace('{r}', role))
+    const demoPlan = getStructuredStages(role, minutes)
+    const demoQs = demoPlan.stages.map(s => s.question)
 
     callApi(
       '/api/interview/start',
-      { interviewId: null, questions: demoQs, livekitEnabled: false },
+      { interviewId: null, questions: demoQs, stages: demoPlan.stages, livekitEnabled: false },
       resumeId || file,
       { role, minutes }
     ).then(async ({ data }) => {
       if (!alive.current) return
       interviewIdRef.current = data.interviewId || null
       setQs(data.questions || demoQs)
+      setStages(Array.isArray(data.stages) && data.stages.length ? data.stages : demoPlan.stages)
       log(`Started ${minutes} min interview for ${role}`)
       void refreshHistory()
 
@@ -596,6 +599,11 @@ export default function Session() {
       <div className="timer">{fmt(Math.max(left, 0))} left · {role} {livekitMode ? '· LiveKit Voice' : ''}</div>
       <Orb mode={mode} level={level} />
       <div className="status">{status}</div>
+      {qs.length > 0 && (
+        <div className="stage-pill">
+          Round {Math.min(qi + 1, qs.length)} of {qs.length} · {stages[qi]?.label || 'Interview'}
+        </div>
+      )}
       <p className="sq">{currentPrompt || qs[qi] || 'Preparing your interview…'}</p>
       <p className="cap">{cap}</p>
       <div className="ctl">

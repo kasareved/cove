@@ -149,3 +149,8 @@ export async function callApi(path, demo, fileOrResumeId, extra = {}) {
 }
 
 export const fmt = s => Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0')
+
+export function safeReturnTo(value) {
+  const raw = String(value || '').trim()
+  return raw.startsWith('/') && !raw.startsWith('//') && !raw.includes('\\') ? raw : '/'
+}

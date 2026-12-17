@@ -1,7 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { existsSync, mkdirSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
-import { basename, join, resolve } from 'node:path'
+import { basename, resolve, sep } from 'node:path'
 import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 
@@ -50,7 +50,7 @@ export function createStorageService(config) {
   function resolveLocalPath(key) {
     const clean = sanitizeKey(key)
     const full = resolve(localRoot, clean)
-    if (!full.startsWith(localRoot)) {
+    if (full !== localRoot && !full.startsWith(localRoot + sep)) {
       throw new Error('Invalid storage key')
     }
     return full
@@ -112,7 +112,9 @@ export function createStorageService(config) {
       const filePath = resolveLocalPath(cleanKey)
       mkdirSync(resolve(filePath, '..'), { recursive: true })
       await writeFile(filePath, buffer)
-      return `/api/storage/file/${encodeURIComponent(cleanKey)}`
+      const exp = Date.now() + 24 * 60 * 60 * 1000
+      const sig = signLocalToken(cleanKey, 'get', exp)
+      return `/api/storage/file/${encodeURIComponent(cleanKey)}?exp=${exp}&sig=${sig}`
     },
 
     async saveLocalSigned({ key, exp, sig, buffer }) {
@@ -130,7 +132,7 @@ export function createStorageService(config) {
 
     async readLocalSigned({ key, exp, sig }) {
       const cleanKey = sanitizeKey(key)
-      if (sig && !verifyLocalToken(cleanKey, 'get', exp, sig)) {
+      if (!sig || !verifyLocalToken(cleanKey, 'get', exp, sig)) {
         const err = new Error('Invalid or expired download signature')
         err.status = 403
         throw err

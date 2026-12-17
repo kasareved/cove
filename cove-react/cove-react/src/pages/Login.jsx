@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { useResume } from '../context/ResumeContext.jsx'
+import { safeReturnTo } from '../lib/api.js'
 
 export default function Login() {
   const {
@@ -18,7 +19,7 @@ export default function Login() {
   const [params] = useSearchParams()
 
   const pending = loc.state || getPendingAction() || {}
-  const returnTo = params.get('returnTo') || pending.returnTo || '/'
+  const returnTo = safeReturnTo(params.get('returnTo') || pending.returnTo)
   const reason =
     pending.message ||
     'Sign in is optional—register or sign in with Google or LinkedIn to export PDFs or start a voice interview.'

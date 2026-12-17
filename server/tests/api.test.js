@@ -9,7 +9,7 @@ import { createLivekitService } from '../src/services/livekit.js'
 import { createLlmService } from '../src/services/llm.js'
 import { createStorageService } from '../src/services/storage.js'
 
-function startTestServer() {
+function startTestServer(overrides = {}) {
   const tempDir = mkdtempSync(join(tmpdir(), 'cove-test-'))
   const config = {
     port: 0,
@@ -22,6 +22,7 @@ function startTestServer() {
     deepgram: { enabled: false, apiKey: '' },
     elevenlabs: { enabled: false, apiKey: '', voiceId: '' },
     spaces: { enabled: false },
+    ...overrides,
   }
   const db = createDb(config.dbPath)
   const storage = createStorageService(config)
@@ -287,4 +288,162 @@ test('Cove API end-to-end resume upload, roast, improve, and interview feedback 
   }).then(r => r.json())
   assert.ok(chatRes.reply.length > 10)
   assert.equal(chatRes.suggestedRoute, '/rate')
+})
+
+test('Structured interview starts with Introduction and orders DSA, OOP, and role-specific rounds', async t => {
+  const srv = await startTestServer()
+  t.after(() => srv.close())
+
+  const resumeText = 'Built REST APIs in Node.js and Java with PostgreSQL caching.'
+
+  // 20-min Software Engineer: Introduction -> DSA -> OOP & Design -> Role-Specific & Resume -> Behavioral & Wrap-Up
+  const swe20 = await fetch(`${srv.baseUrl}/api/interview/start`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ resumeText, role: 'Software Engineer', minutes: 20 }),
+  }).then(r => r.json())
+
+  assert.equal(swe20.trackId, 'swe')
+  assert.deepEqual(
+    swe20.stages.map(s => s.label),
+    ['Introduction', 'DSA', 'OOP & Design', 'Role-Specific & Resume', 'Behavioral & Wrap-Up']
+  )
+  assert.equal(swe20.questions.length, 5)
+  assert.match(swe20.questions[0], /introduce yourself/i)
+
+  const turn1 = await fetch(`${srv.baseUrl}/api/interview/${swe20.interviewId}/respond`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      answer: 'I am a software engineer with 3 years of backend experience in Node.js and Java.',
+      questionIndex: 0,
+    }),
+  }).then(r => r.json())
+  assert.equal(turn1.currentStage, 'Introduction')
+  assert.equal(turn1.nextStage, 'DSA')
+  assert.equal(turn1.advanceQuestion, true)
+
+  // 10-min Software Engineer still covers Introduction -> DSA -> OOP & Role-Specific
+  const swe10 = await fetch(`${srv.baseUrl}/api/interview/questions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ resumeText, role: 'Software Engineer', minutes: 10 }),
+  }).then(r => r.json())
+  assert.deepEqual(
+    swe10.stages.map(s => s.label),
+    ['Introduction', 'DSA', 'OOP & Role-Specific']
+  )
+
+  // Other role tracks also start with Introduction followed by role-appropriate rounds
+  for (const [role, expectedFirst, expectedSecond] of [
+    ['Frontend Developer', 'Introduction', 'DSA & JS Fundamentals'],
+    ['Data Scientist', 'Introduction', 'DSA & Data Coding'],
+    ['DevOps Engineer', 'Introduction', 'Systems & Networking'],
+    ['Product Manager', 'Introduction', 'Core Fundamentals'],
+  ]) {
+    const res = await fetch(`${srv.baseUrl}/api/interview/questions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ resumeText, role, minutes: 20 }),
+    }).then(r => r.json())
+    assert.equal(res.stages[0].label, expectedFirst)
+    assert.equal(res.stages[1].label, expectedSecond)
+  }
+})
+
+test('Security hardening: headers, signed storage reads, CORS, upload filtering, URL sanitization, and rate limiting', async t => {
+  const srv = await startTestServer({
+    rateLimit: { enabled: true, authMax: 3, aiMax: 20, globalMax: 100 },
+    google: { enabled: true, clientId: 'cid', clientSecret: 'csec', redirectUri: 'http://localhost:5000/api/auth/google/callback' },
+  })
+  t.after(() => srv.close())
+
+  // 1. Security headers & x-powered-by disabled
+  const healthRes = await fetch(`${srv.baseUrl}/api/health`)
+  assert.equal(healthRes.headers.get('x-content-type-options'), 'nosniff')
+  assert.equal(healthRes.headers.get('x-frame-options'), 'DENY')
+  assert.equal(healthRes.headers.get('x-powered-by'), null)
+
+  // 2. CORS blocks untrusted origins
+  const badCors = await fetch(`${srv.baseUrl}/api/health`, {
+    headers: { Origin: 'https://evil.example.com' },
+  })
+  assert.equal(badCors.status, 403)
+
+  // 3. Unsigned local storage reads are rejected (403); signed reads succeed with attachment headers
+  const presign = await fetch(`${srv.baseUrl}/api/resumes/presign`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ filename: 'resume.pdf', contentType: 'application/pdf', size: 12 }),
+  }).then(r => r.json())
+  await fetch(`${srv.baseUrl}${presign.uploadUrl}`, {
+    method: 'PUT',
+    body: Buffer.from('hello resume'),
+  })
+
+  const unsignedGet = await fetch(`${srv.baseUrl}/api/storage/file/${encodeURIComponent(presign.key)}`)
+  assert.equal(unsignedGet.status, 403)
+
+  const signedGet = await fetch(`${srv.baseUrl}${presign.publicUrl}`)
+  assert.equal(signedGet.status, 200)
+  assert.equal(signedGet.headers.get('x-content-type-options'), 'nosniff')
+  assert.match(signedGet.headers.get('content-disposition') || '', /^attachment;/)
+
+  // 4. Reject disallowed file extensions on direct upload
+  const badUpload = new FormData()
+  badUpload.append('resume', new Blob(['<script>alert(1)</script>'], { type: 'text/html' }), 'xss.html')
+  const badUploadRes = await fetch(`${srv.baseUrl}/api/resume/rate`, { method: 'POST', body: badUpload })
+  assert.equal(badUploadRes.status, 400)
+
+  // 5. Reject unsafe avatarUrl (SVG script / javascript:) and unsafe linkedinUrl on profile update
+  const reg = await fetch(`${srv.baseUrl}/api/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'sec@example.com', password: 'password123', name: 'Sec' }),
+  }).then(r => r.json())
+
+  const badAvatar = await fetch(`${srv.baseUrl}/api/auth/profile`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${reg.token}` },
+    body: JSON.stringify({ avatarUrl: 'data:image/svg+xml;utf8,<svg><script>alert(1)</script></svg>' }),
+  })
+  assert.equal(badAvatar.status, 400)
+
+  const badLinkedin = await fetch(`${srv.baseUrl}/api/auth/profile`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${reg.token}` },
+    body: JSON.stringify({ linkedinUrl: 'javascript:alert(1)' }),
+  })
+  assert.equal(badLinkedin.status, 400)
+
+  // 6. OAuth start rejects arbitrary origin & protocol-relative returnTo
+  const oauthRes = await fetch(
+    `${srv.baseUrl}/api/auth/google/start?origin=${encodeURIComponent('https://evil.example.com')}&returnTo=${encodeURIComponent('//evil.example.com')}`,
+    { redirect: 'manual' }
+  )
+  assert.equal(oauthRes.status, 302)
+  const loc = new URL(oauthRes.headers.get('location'))
+  const stateParam = loc.searchParams.get('state')
+  const decodedState = JSON.parse(Buffer.from(stateParam.split('.')[0], 'base64url').toString('utf8'))
+  assert.equal(decodedState.frontendOrigin, 'http://localhost:5173')
+  assert.equal(decodedState.returnTo, '/')
+
+  // 7. Auth rate limiting returns 429 after authMax (3) requests (reg already used 1)
+  await fetch(`${srv.baseUrl}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'sec@example.com', password: 'wrong' }),
+  })
+  await fetch(`${srv.baseUrl}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'sec@example.com', password: 'wrong' }),
+  })
+  const limited = await fetch(`${srv.baseUrl}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'sec@example.com', password: 'wrong' }),
+  })
+  assert.equal(limited.status, 429)
+  assert.ok(limited.headers.get('retry-after'))
 })

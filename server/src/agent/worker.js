@@ -6,6 +6,7 @@ import * as livekitPlugin from '@livekit/agents-plugin-livekit'
 import * as openai from '@livekit/agents-plugin-openai'
 import * as silero from '@livekit/agents-plugin-silero'
 import { getConfig } from '../config.js'
+import { buildInterviewBlueprint } from '../services/interviewPlan.js'
 
 const config = getConfig()
 const encoder = new TextEncoder()
@@ -34,23 +35,26 @@ function extractItemText(item) {
 }
 
 function buildInterviewerPrompt({ role, minutes, resumeText, questions }) {
+  const blueprint = buildInterviewBlueprint(role, minutes)
   const qList = Array.isArray(questions) && questions.length
-    ? questions.map((q, i) => `${i + 1}. ${q}`).join('\n')
-    : '1. Tell me about your background and strongest project.\n2. Walk through a hard technical problem you solved.'
+    ? questions.map((q, i) => `${i + 1}. [${blueprint.stages[i]?.label || 'Round'}] ${q}`).join('\n')
+    : blueprint.stages.map((s, i) => `${i + 1}. [${s.label}] ${s.fallbackQuestion}`).join('\n')
 
-  return `You are Cove, a sharp, human-sounding voice technical interviewer conducting a ${minutes}-minute interview for a "${role}" candidate.
+  return `You are Cove, a sharp, human-sounding voice technical interviewer conducting a structured ${minutes}-minute interview for a "${role}" candidate (${blueprint.trackLabel} track).
 
-Voice & pacing rules:
+Voice & structured round rules:
+- Follow the numbered rounds strictly in order, starting with Round 1 (Introduction) before moving into technical/role rounds.
 - Speak naturally in 1 to 3 concise sentences per turn. Never use markdown, bullet lists, or emojis.
 - Ask ONE question at a time and wait for the candidate's response.
 - Ground your questions and follow-ups in the candidate's actual resume projects, metrics, and claims.
-- If an answer is vague or skips trade-offs, ask one focused follow-up before moving to the next topic.
-- After covering the core questions or when asked to wrap up, give a brief warm closing remark and tell the candidate they can click End to view their feedback report.
+- If an answer is vague or skips complexity, trade-offs, or details, ask one focused follow-up before moving smoothly to the next round.
+- When advancing to a new round, briefly signal the transition (for example, moving from Introduction into DSA or OOP).
+- After covering the final round or when asked to wrap up, give a brief warm closing remark and tell the candidate they can click End to view their feedback report.
 
 Candidate resume excerpt:
 ${String(resumeText || 'No resume text extracted.').slice(0, 6000)}
 
-Interview plan:
+Structured interview plan:
 ${qList}`
 }
 
@@ -183,7 +187,7 @@ export default defineAgent({
     await session.start({ agent, room: ctx.room })
 
     session.generateReply({
-      instructions: `Greet the candidate warmly for the ${role} interview, briefly mention you reviewed their resume, and ask the opening question.`,
+      instructions: `Greet the candidate warmly for the ${role} interview, briefly mention you reviewed their resume, and start with Round 1 (Introduction).`,
     })
   },
 })

@@ -1,26 +1,38 @@
-import { createHmac, randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto'
+import { createHmac, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto'
+import { promisify } from 'node:util'
 import express from 'express'
 import cors from 'cors'
 import multer from 'multer'
 import { extractResumeText } from './services/resumeParser.js'
+import {
+  createRateLimiter,
+  createSecurityHeaders,
+  getAllowedOrigins,
+  isSafeAvatarUrl,
+  isSafeHttpUrl,
+  sanitizeOrigin,
+  sanitizeReturnTo,
+} from './middleware/security.js'
 
+const scryptAsync = promisify(scrypt)
 const ALLOWED_EXT = new Set(['pdf', 'doc', 'docx'])
+const ALLOWED_UPLOAD_EXT = new Set(['pdf', 'doc', 'docx', 'txt'])
 
-function hasAllowedExtension(filename = '') {
+function hasAllowedExtension(filename = '', allowedSet = ALLOWED_EXT) {
   const ext = String(filename).split('.').pop()?.toLowerCase()
-  return Boolean(ext && ALLOWED_EXT.has(ext))
+  return Boolean(ext && allowedSet.has(ext))
 }
 
-function hashPassword(password) {
+async function hashPassword(password) {
   const salt = randomBytes(16).toString('hex')
-  const derived = scryptSync(String(password), salt, 64).toString('hex')
+  const derived = (await scryptAsync(String(password), salt, 64)).toString('hex')
   return `${salt}:${derived}`
 }
 
-function verifyPassword(password, stored) {
+async function verifyPassword(password, stored) {
   const [salt, expectedHex] = String(stored || '').split(':')
   if (!salt || !expectedHex) return false
-  const derived = scryptSync(String(password), salt, 64)
+  const derived = await scryptAsync(String(password), salt, 64)
   const expected = Buffer.from(expectedHex, 'hex')
   return derived.length === expected.length && timingSafeEqual(derived, expected)
 }
@@ -75,13 +87,73 @@ function appendUserProfileContext(resumeText, req, db) {
 
 export function createApp({ config, db, storage, llm, livekit }) {
   const app = express()
+  app.disable('x-powered-by')
+  if (config.trustProxy) {
+    app.set('trust proxy', 1)
+  }
+
   const upload = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: 5 * 1024 * 1024 },
+    fileFilter: (_req, file, cb) => {
+      if (!hasAllowedExtension(file.originalname, ALLOWED_UPLOAD_EXT)) {
+        const err = new Error('Only PDF, DOC, DOCX, or TXT files are supported.')
+        err.status = 400
+        return cb(err)
+      }
+      cb(null, true)
+    },
   })
 
-  app.use(cors())
-  app.use(express.json({ limit: '2mb' }))
+  const audioUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 10 * 1024 * 1024 },
+    fileFilter: (_req, file, cb) => {
+      const mime = String(file.mimetype || '').toLowerCase()
+      if (mime && !mime.startsWith('audio/') && mime !== 'video/webm' && mime !== 'application/octet-stream') {
+        const err = new Error('Unsupported audio upload type.')
+        err.status = 400
+        return cb(err)
+      }
+      cb(null, true)
+    },
+  })
+
+  const allowedOrigins = getAllowedOrigins(config)
+  const rlEnabled = config.rateLimit?.enabled !== false
+  const globalLimiter = createRateLimiter({
+    windowMs: 60 * 1000,
+    max: config.rateLimit?.globalMax || 300,
+    keyPrefix: 'global',
+    enabled: rlEnabled,
+  })
+  const authLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: config.rateLimit?.authMax || 30,
+    keyPrefix: 'auth',
+    enabled: rlEnabled,
+  })
+  const aiLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: config.rateLimit?.aiMax || 60,
+    keyPrefix: 'ai',
+    enabled: rlEnabled,
+  })
+
+  app.use(createSecurityHeaders(config))
+  app.use(
+    cors({
+      origin(origin, cb) {
+        if (!origin || allowedOrigins.has(origin)) return cb(null, true)
+        const err = new Error('Origin not allowed by CORS policy.')
+        err.status = 403
+        return cb(err)
+      },
+      credentials: true,
+    })
+  )
+  app.use(express.json({ limit: '1mb' }))
+  app.use('/api', globalLimiter)
 
   async function resolveResumeContext(req) {
     // 1. Existing resume registered via presigned Object Store upload
@@ -176,14 +248,17 @@ export function createApp({ config, db, storage, llm, livekit }) {
         exp: req.query.exp,
         sig: req.query.sig,
       })
-      res.send(buf)
+      const safeName = String(key.split('/').pop() || 'file').replace(/[^a-zA-Z0-9._-]/g, '_')
+      res.setHeader('X-Content-Type-Options', 'nosniff')
+      res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`)
+      res.type('application/octet-stream').send(buf)
     } catch (err) {
       next(err)
     }
   })
 
   // Step 1 of Frontend <-> Object Store flow: mint presigned PUT URL
-  app.post('/api/resumes/presign', async (req, res, next) => {
+  app.post('/api/resumes/presign', aiLimiter, async (req, res, next) => {
     try {
       const { filename, contentType = 'application/octet-stream', size = 0 } = req.body || {}
       if (!filename || !hasAllowedExtension(filename)) {
@@ -242,7 +317,7 @@ export function createApp({ config, db, storage, llm, livekit }) {
   })
 
   // Rate + Roast resume
-  app.post('/api/resume/rate', upload.single('resume'), async (req, res, next) => {
+  app.post('/api/resume/rate', aiLimiter, upload.single('resume'), async (req, res, next) => {
     try {
       const ctx = await resolveResumeContext(req)
       if (!ctx) return res.status(400).json({ error: 'Resume file or resumeId is required.' })
@@ -268,7 +343,7 @@ export function createApp({ config, db, storage, llm, livekit }) {
   })
 
   // Improve resume (+ 2 pre-improved drafts + saved user draft if present)
-  app.post('/api/resume/improve', upload.single('resume'), async (req, res, next) => {
+  app.post('/api/resume/improve', aiLimiter, upload.single('resume'), async (req, res, next) => {
     try {
       const ctx = await resolveResumeContext(req)
       if (!ctx) return res.status(400).json({ error: 'Resume file or resumeId is required.' })
@@ -297,13 +372,16 @@ export function createApp({ config, db, storage, llm, livekit }) {
     const row = db.getResume(req.params.id)
     if (!row) return res.status(404).json({ error: 'Resume not found.' })
     const content = String(req.body?.content || '')
-    const activeId = String(req.body?.activeId || 'impact')
+    if (content.length > 200_000) {
+      return res.status(400).json({ error: 'Draft content exceeds maximum size.' })
+    }
+    const activeId = String(req.body?.activeId || 'impact').slice(0, 40)
     const draft = db.saveDraft(row.id, { activeId, content })
     res.json({ ok: true, draft })
   })
 
   // Compatibility questions endpoint
-  app.post('/api/interview/questions', upload.single('resume'), async (req, res, next) => {
+  app.post('/api/interview/questions', aiLimiter, upload.single('resume'), async (req, res, next) => {
     try {
       const ctx = await resolveResumeContext(req)
       if (!ctx) return res.status(400).json({ error: 'Resume file or resumeId is required.' })
@@ -317,7 +395,7 @@ export function createApp({ config, db, storage, llm, livekit }) {
   })
 
   // Start LiveKit voice interview session
-  app.post('/api/interview/start', upload.single('resume'), async (req, res, next) => {
+  app.post('/api/interview/start', aiLimiter, upload.single('resume'), async (req, res, next) => {
     try {
       const ctx = await resolveResumeContext(req)
       if (!ctx) return res.status(400).json({ error: 'Resume file or resumeId is required.' })
@@ -325,7 +403,10 @@ export function createApp({ config, db, storage, llm, livekit }) {
       const role = String(req.body?.role || 'Software Engineer').trim()
       const minutes = Math.max(5, Math.min(60, Number(req.body?.minutes || 20)))
       const contextText = ctx.interviewText || ctx.resumeText
-      const { questions } = await llm.generateInterviewQuestions(contextText, { role, minutes })
+      const { questions, stages, trackId, trackLabel } = await llm.generateInterviewQuestions(contextText, {
+        role,
+        minutes,
+      })
 
       const interviewId = randomUUID()
       const roomName = `cove-${interviewId.slice(0, 8)}`
@@ -355,6 +436,9 @@ export function createApp({ config, db, storage, llm, livekit }) {
         role,
         minutes,
         questions,
+        stages,
+        trackId,
+        trackLabel,
         ...lk,
       })
     } catch (err) {
@@ -381,7 +465,7 @@ export function createApp({ config, db, storage, llm, livekit }) {
   })
 
   // Generate contextual interviewer response (follow-up or transition) after a candidate answer
-  app.post('/api/interview/:id/respond', async (req, res, next) => {
+  app.post('/api/interview/:id/respond', aiLimiter, async (req, res, next) => {
     try {
       const interview = db.getInterview(req.params.id)
       if (!interview) return res.status(404).json({ error: 'Interview not found.' })
@@ -425,7 +509,7 @@ export function createApp({ config, db, storage, llm, livekit }) {
   })
 
   // Fallback audio answer upload -> Deepgram REST transcription when Web Speech API is unavailable
-  app.post('/api/interview/:id/audio', upload.single('audio'), async (req, res, next) => {
+  app.post('/api/interview/:id/audio', aiLimiter, audioUpload.single('audio'), async (req, res, next) => {
     try {
       const interview = db.getInterview(req.params.id)
       if (!interview) return res.status(404).json({ error: 'Interview not found.' })
@@ -462,7 +546,7 @@ export function createApp({ config, db, storage, llm, livekit }) {
   })
 
   // Finish interview and generate structured feedback
-  app.post('/api/interview/:id/finish', async (req, res, next) => {
+  app.post('/api/interview/:id/finish', aiLimiter, async (req, res, next) => {
     try {
       const interview = db.getInterview(req.params.id)
       if (!interview) return res.status(404).json({ error: 'Interview not found.' })
@@ -527,10 +611,11 @@ export function createApp({ config, db, storage, llm, livekit }) {
     })
   })
 
-  app.post('/api/chat', upload.single('resume'), async (req, res, next) => {
+  app.post('/api/chat', aiLimiter, upload.single('resume'), async (req, res, next) => {
     try {
       const message = String(req.body?.message || '').trim()
       if (!message) return res.status(400).json({ error: 'Message is required.' })
+      if (message.length > 4000) return res.status(400).json({ error: 'Message is too long.' })
       const ctx = await resolveResumeContext(req)
       const result = await llm.chatWithResume({
         message,
@@ -546,14 +631,14 @@ export function createApp({ config, db, storage, llm, livekit }) {
   // Optional authentication (gated on Export PDF & Start Interview)
   function signOAuthState(payload) {
     const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url')
-    const sig = createHmac('sha256', config.storageSecret || 'cove-oauth').update(encoded).digest('base64url')
+    const sig = createHmac('sha256', config.storageSecret).update(encoded).digest('base64url')
     return `${encoded}.${sig}`
   }
 
   function verifyOAuthState(state) {
     const [encoded, sig] = String(state || '').split('.')
     if (!encoded || !sig) return null
-    const expected = createHmac('sha256', config.storageSecret || 'cove-oauth').update(encoded).digest('base64url')
+    const expected = createHmac('sha256', config.storageSecret).update(encoded).digest('base64url')
     const a = Buffer.from(expected)
     const b = Buffer.from(sig)
     if (a.length !== b.length || !timingSafeEqual(a, b)) return null
@@ -566,12 +651,14 @@ export function createApp({ config, db, storage, llm, livekit }) {
     }
   }
 
-  function issueSession(res, user) {
-    const token = randomBytes(24).toString('hex')
+  function issueSession(req, res, user) {
+    const token = randomBytes(32).toString('hex')
     db.createAuthSession({ token, userId: user.id })
+    const isHttps = Boolean(config.isProduction || req.secure || req.headers['x-forwarded-proto'] === 'https')
     res.cookie('cove_session', token, {
       httpOnly: true,
       sameSite: 'lax',
+      secure: isHttps,
       path: '/',
       maxAge: 7 * 24 * 60 * 60 * 1000,
     })
@@ -588,92 +675,104 @@ export function createApp({ config, db, storage, llm, livekit }) {
     })
   })
 
-  app.post('/api/auth/register', (req, res) => {
-    const email = String(req.body?.email || '').trim().toLowerCase()
-    const password = String(req.body?.password || '')
-    const name = String(req.body?.name || '').trim()
+  app.post('/api/auth/register', authLimiter, async (req, res, next) => {
+    try {
+      const email = String(req.body?.email || '').trim().toLowerCase()
+      const password = String(req.body?.password || '')
+      const name = String(req.body?.name || '').trim().slice(0, 120)
 
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      return res.status(400).json({ error: 'Enter a valid email address.' })
-    }
-    if (password.length < 6) {
-      return res.status(400).json({ error: 'Password must be at least 6 characters.' })
-    }
-    if (db.getUserByEmail(email)) {
-      return res.status(409).json({ error: 'An account with this email already exists. Sign in instead.' })
-    }
-
-    const user = db.createUser({
-      id: randomUUID(),
-      email,
-      name: name || email.split('@')[0],
-      provider: 'email',
-      passwordHash: hashPassword(password),
-    })
-    const token = issueSession(res, user)
-    res.json({ token, user: sanitizeUser(user) })
-  })
-
-  app.post('/api/auth/login', (req, res) => {
-    const email = String(req.body?.email || '').trim().toLowerCase()
-    const password = String(req.body?.password || '')
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      return res.status(400).json({ error: 'Enter a valid email address.' })
-    }
-    const user = db.getUserByEmail(email)
-    if (!user) {
-      return res.status(401).json({ error: 'No account found for this email. Click Register to create one.' })
-    }
-    if (!user.password_hash) {
-      return res.status(409).json({ error: `This email is linked to ${user.provider}. Continue with ${user.provider} instead.` })
-    }
-    if (!verifyPassword(password, user.password_hash)) {
-      return res.status(401).json({ error: 'Incorrect email or password.' })
-    }
-    const token = issueSession(res, user)
-    res.json({ token, user: sanitizeUser(user) })
-  })
-
-  app.post('/api/auth/email', (req, res) => {
-    const email = String(req.body?.email || '').trim().toLowerCase()
-    const password = String(req.body?.password || '')
-    const name = String(req.body?.name || '').trim()
-    const mode = req.body?.mode
-
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      return res.status(400).json({ error: 'Enter a valid email address.' })
-    }
-    if (password.length < 6) {
-      return res.status(400).json({ error: 'Password must be at least 6 characters.' })
-    }
-
-    let user = db.getUserByEmail(email)
-    if (mode === 'register' && user) {
-      return res.status(409).json({ error: 'Account already exists. Switch to Sign in.' })
-    }
-    if (mode === 'login' && !user) {
-      return res.status(401).json({ error: 'No account found. Switch to Register for new users.' })
-    }
-
-    if (user) {
-      if (!user.password_hash) {
-        return res.status(409).json({ error: `This email is registered with ${user.provider}.` })
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return res.status(400).json({ error: 'Enter a valid email address.' })
       }
-      if (!verifyPassword(password, user.password_hash)) {
-        return res.status(401).json({ error: 'Incorrect email or password.' })
+      if (password.length < 6 || password.length > 256) {
+        return res.status(400).json({ error: 'Password must be between 6 and 256 characters.' })
       }
-    } else {
-      user = db.createUser({
+      if (db.getUserByEmail(email)) {
+        return res.status(409).json({ error: 'An account with this email already exists. Sign in instead.' })
+      }
+
+      const user = db.createUser({
         id: randomUUID(),
         email,
         name: name || email.split('@')[0],
         provider: 'email',
-        passwordHash: hashPassword(password),
+        passwordHash: await hashPassword(password),
       })
+      const token = issueSession(req, res, user)
+      res.json({ token, user: sanitizeUser(user) })
+    } catch (err) {
+      next(err)
     }
+  })
 
-    const token = issueSession(res, user)
-    res.json({ token, user: sanitizeUser(user) })
+  app.post('/api/auth/login', authLimiter, async (req, res, next) => {
+    try {
+      const email = String(req.body?.email || '').trim().toLowerCase()
+      const password = String(req.body?.password || '')
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return res.status(400).json({ error: 'Enter a valid email address.' })
+      }
+      const user = db.getUserByEmail(email)
+      if (!user) {
+        return res.status(401).json({ error: 'Incorrect email or password.' })
+      }
+      if (!user.password_hash) {
+        return res.status(409).json({ error: `This email is linked to ${user.provider}. Continue with ${user.provider} instead.` })
+      }
+      if (!(await verifyPassword(password, user.password_hash))) {
+        return res.status(401).json({ error: 'Incorrect email or password.' })
+      }
+      const token = issueSession(req, res, user)
+      res.json({ token, user: sanitizeUser(user) })
+    } catch (err) {
+      next(err)
+    }
+  })
+
+  app.post('/api/auth/email', authLimiter, async (req, res, next) => {
+    try {
+      const email = String(req.body?.email || '').trim().toLowerCase()
+      const password = String(req.body?.password || '')
+      const name = String(req.body?.name || '').trim().slice(0, 120)
+      const mode = req.body?.mode
+
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return res.status(400).json({ error: 'Enter a valid email address.' })
+      }
+      if (password.length < 6 || password.length > 256) {
+        return res.status(400).json({ error: 'Password must be between 6 and 256 characters.' })
+      }
+
+      let user = db.getUserByEmail(email)
+      if (mode === 'register' && user) {
+        return res.status(409).json({ error: 'Account already exists. Switch to Sign in.' })
+      }
+      if (mode === 'login' && !user) {
+        return res.status(401).json({ error: 'Incorrect email or password.' })
+      }
+
+      if (user) {
+        if (!user.password_hash) {
+          return res.status(409).json({ error: `This email is registered with ${user.provider}.` })
+        }
+        if (!(await verifyPassword(password, user.password_hash))) {
+          return res.status(401).json({ error: 'Incorrect email or password.' })
+        }
+      } else {
+        user = db.createUser({
+          id: randomUUID(),
+          email,
+          name: name || email.split('@')[0],
+          provider: 'email',
+          passwordHash: await hashPassword(password),
+        })
+      }
+
+      const token = issueSession(req, res, user)
+      res.json({ token, user: sanitizeUser(user) })
+    } catch (err) {
+      next(err)
+    }
   })
 
   // Google account selection + creation
@@ -681,8 +780,8 @@ export function createApp({ config, db, storage, llm, livekit }) {
     if (!config.google?.enabled) {
       return res.status(501).json({ error: 'Google OAuth is not configured on the server.' })
     }
-    const returnTo = String(req.query.returnTo || '/')
-    const frontendOrigin = String(req.query.origin || 'http://localhost:5173')
+    const returnTo = sanitizeReturnTo(req.query.returnTo)
+    const frontendOrigin = sanitizeOrigin(req.query.origin, config)
     const state = signOAuthState({
       nonce: randomBytes(12).toString('hex'),
       returnTo,
@@ -749,20 +848,25 @@ export function createApp({ config, db, storage, llm, livekit }) {
         })
       }
 
-      const sessionToken = issueSession(res, user)
-      const dest = `${parsed.frontendOrigin}/#/login?token=${encodeURIComponent(sessionToken)}&returnTo=${encodeURIComponent(parsed.returnTo || '/')}`
+      const safeOrigin = sanitizeOrigin(parsed.frontendOrigin, config)
+      const safeReturnTo = sanitizeReturnTo(parsed.returnTo)
+      const sessionToken = issueSession(req, res, user)
+      const dest = `${safeOrigin}/#/login?token=${encodeURIComponent(sessionToken)}&returnTo=${encodeURIComponent(safeReturnTo)}`
       res.redirect(dest)
     } catch (err) {
       next(err)
     }
   })
 
-  app.post('/api/auth/google/dev', (req, res) => {
+  app.post('/api/auth/google/dev', authLimiter, (req, res) => {
+    if (config.allowDevAuth === false) {
+      return res.status(403).json({ error: 'Dev authentication is disabled in production.' })
+    }
     if (config.google?.enabled) {
       return res.status(400).json({ error: 'Live Google OAuth is configured; use /api/auth/google/start.' })
     }
     const email = String(req.body?.email || '').trim().toLowerCase()
-    const name = String(req.body?.name || '').trim()
+    const name = String(req.body?.name || '').trim().slice(0, 120)
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       return res.status(400).json({ error: 'Enter a valid Google email address.' })
     }
@@ -779,19 +883,25 @@ export function createApp({ config, db, storage, llm, livekit }) {
       })
     }
 
-    const token = issueSession(res, user)
+    const token = issueSession(req, res, user)
     res.json({ token, user: sanitizeUser(user) })
   })
 
-  app.post('/api/auth/linkedin/dev', (req, res) => {
+  app.post('/api/auth/linkedin/dev', authLimiter, (req, res) => {
+    if (config.allowDevAuth === false) {
+      return res.status(403).json({ error: 'Dev authentication is disabled in production.' })
+    }
     if (config.linkedin?.enabled) {
       return res.status(400).json({ error: 'Live LinkedIn OAuth is configured; use /api/auth/linkedin/start.' })
     }
     const email = String(req.body?.email || '').trim().toLowerCase()
-    const name = String(req.body?.name || '').trim()
+    const name = String(req.body?.name || '').trim().slice(0, 120)
     const linkedinUrl = String(req.body?.linkedinUrl || '').trim() || null
-    const linkedinHeadline = String(req.body?.linkedinHeadline || '').trim() || null
-    const linkedinSummary = String(req.body?.linkedinSummary || '').trim() || null
+    if (!isSafeHttpUrl(linkedinUrl)) {
+      return res.status(400).json({ error: 'LinkedIn URL must start with http:// or https://.' })
+    }
+    const linkedinHeadline = String(req.body?.linkedinHeadline || '').trim().slice(0, 300) || null
+    const linkedinSummary = String(req.body?.linkedinSummary || '').trim().slice(0, 4000) || null
     const useProfileForInterview = req.body?.useProfileForInterview !== false
 
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
@@ -821,7 +931,7 @@ export function createApp({ config, db, storage, llm, livekit }) {
       })
     }
 
-    const token = issueSession(res, user)
+    const token = issueSession(req, res, user)
     res.json({ token, user: sanitizeUser(user) })
   })
 
@@ -829,8 +939,8 @@ export function createApp({ config, db, storage, llm, livekit }) {
     if (!config.linkedin?.enabled) {
       return res.status(501).json({ error: 'LinkedIn OAuth is not configured on the server.' })
     }
-    const returnTo = String(req.query.returnTo || '/')
-    const frontendOrigin = String(req.query.origin || 'http://localhost:5173')
+    const returnTo = sanitizeReturnTo(req.query.returnTo)
+    const frontendOrigin = sanitizeOrigin(req.query.origin, config)
     const useProfileForInterview = req.query.useProfile !== '0'
     const state = signOAuthState({
       nonce: randomBytes(12).toString('hex'),
@@ -902,8 +1012,10 @@ export function createApp({ config, db, storage, llm, livekit }) {
         })
       }
 
-      const sessionToken = issueSession(res, user)
-      const dest = `${parsed.frontendOrigin}/#/oauth/linkedin?token=${encodeURIComponent(sessionToken)}&returnTo=${encodeURIComponent(parsed.returnTo || '/')}`
+      const safeOrigin = sanitizeOrigin(parsed.frontendOrigin, config)
+      const safeReturnTo = sanitizeReturnTo(parsed.returnTo)
+      const sessionToken = issueSession(req, res, user)
+      const dest = `${safeOrigin}/#/oauth/linkedin?token=${encodeURIComponent(sessionToken)}&returnTo=${encodeURIComponent(safeReturnTo)}`
       res.redirect(dest)
     } catch (err) {
       next(err)
@@ -915,21 +1027,31 @@ export function createApp({ config, db, storage, llm, livekit }) {
     const session = db.getAuthSession(token)
     if (!session?.user) return res.status(401).json({ error: 'Authentication required.' })
 
-    const avatarUrl = typeof req.body?.avatarUrl === 'string' ? req.body.avatarUrl : null
+    const avatarUrl = typeof req.body?.avatarUrl === 'string' ? req.body.avatarUrl.trim() : null
     if (avatarUrl && avatarUrl.length > 500_000) {
       return res.status(400).json({ error: 'Profile picture is too large.' })
+    }
+    if (avatarUrl && !isSafeAvatarUrl(avatarUrl)) {
+      return res.status(400).json({ error: 'Invalid profile picture format.' })
+    }
+
+    const linkedinUrl = typeof req.body?.linkedinUrl === 'string' ? req.body.linkedinUrl.trim() || null : null
+    if (!isSafeHttpUrl(linkedinUrl)) {
+      return res.status(400).json({ error: 'LinkedIn URL must start with http:// or https://.' })
     }
 
     const allowedPlans = new Set(['free', 'pro', 'career'])
     const plan = allowedPlans.has(req.body?.plan) ? req.body.plan : ''
 
     const updated = db.updateUserProfile(session.user.id, {
-      name: typeof req.body?.name === 'string' ? req.body.name.trim() : '',
+      name: typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 120) : '',
       avatarUrl,
       plan,
-      linkedinUrl: req.body?.linkedinUrl ?? null,
-      linkedinHeadline: req.body?.linkedinHeadline ?? null,
-      linkedinSummary: req.body?.linkedinSummary ?? null,
+      linkedinUrl,
+      linkedinHeadline:
+        typeof req.body?.linkedinHeadline === 'string' ? req.body.linkedinHeadline.trim().slice(0, 300) || null : null,
+      linkedinSummary:
+        typeof req.body?.linkedinSummary === 'string' ? req.body.linkedinSummary.trim().slice(0, 4000) || null : null,
       useProfileForInterview:
         typeof req.body?.useProfileForInterview === 'boolean' ? req.body.useProfileForInterview : null,
     })
@@ -944,8 +1066,12 @@ export function createApp({ config, db, storage, llm, livekit }) {
   })
 
   app.use((err, _req, res, _next) => {
-    const status = err.status || 500
-    res.status(status).json({ error: err.message || 'Internal server error' })
+    const status = err.status || (err.code === 'LIMIT_FILE_SIZE' ? 413 : 500)
+    if (status >= 500) {
+      console.error('[API Error]', err)
+      return res.status(status).json({ error: 'Internal server error' })
+    }
+    res.status(status).json({ error: err.message || 'Request failed' })
   })
 
   return app
