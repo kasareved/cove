@@ -1,0 +1,115 @@
+import { existsSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import dotenv from 'dotenv'
+
+const __dirname = dirname(fileURLToPath(import.meta.url))
+const serverRoot = resolve(__dirname, '..')
+const projectRoot = resolve(serverRoot, '..')
+
+// Load .env from server/, repo root, or frontend folder (first value wins).
+for (const envPath of [
+  resolve(serverRoot, '.env'),
+  resolve(projectRoot, '.env'),
+  resolve(projectRoot, 'cove-react', 'cove-react', '.env'),
+]) {
+  if (existsSync(envPath)) {
+    dotenv.config({ path: envPath, override: false })
+  }
+}
+
+function parseSpacesConfig() {
+  const originUrl = (process.env.DO_SPACES_ORIGIN_URL || '').trim()
+  const cdnUrl = (process.env.DO_SPACES_CDN_URL || '').trim()
+  const accessKey = (process.env.DO_SPACES_ACCESS_KEY || process.env.DO_SPACES_API_KEY || '').trim()
+  const secretKey = (process.env.DO_SPACES_SECRET_KEY || process.env.DO_SPACES_API_SECRET || '').trim()
+  let bucket = (process.env.DO_SPACES_BUCKET || '').trim()
+  let region = (process.env.DO_SPACES_REGION || '').trim()
+  let endpoint = ''
+
+  if (originUrl) {
+    try {
+      const u = new URL(originUrl)
+      const hostParts = u.hostname.split('.')
+      // Virtual-hosted style: <bucket>.<region>.digitaloceanspaces.com
+      if (hostParts.length >= 4 && hostParts.slice(-2).join('.') === 'digitaloceanspaces.com') {
+        if (!bucket) bucket = hostParts[0]
+        if (!region) region = hostParts[1]
+        endpoint = `${u.protocol}//${hostParts.slice(1).join('.')}`
+      } else {
+        endpoint = originUrl.replace(/\/+$/, '')
+      }
+    } catch {
+      endpoint = originUrl.replace(/\/+$/, '')
+    }
+  }
+
+  const enabled = Boolean(endpoint && bucket && accessKey && secretKey)
+  return {
+    enabled,
+    originUrl,
+    cdnUrl: cdnUrl.replace(/\/+$/, ''),
+    endpoint,
+    bucket,
+    region: region || 'us-east-1',
+    accessKey,
+    secretKey,
+  }
+}
+
+export function getConfig() {
+  const port = Number(process.env.PORT || 5000)
+  const livekitUrl = (process.env.LIVEKIT_URL || '').trim()
+  const livekitApiKey = (process.env.LIVEKIT_API_KEY || '').trim()
+  const livekitApiSecret = (process.env.LIVEKIT_API_SECRET || '').trim()
+  const openrouterApiKey = (process.env.OPENROUTER_API_KEY || '').trim()
+  const deepgramApiKey = (process.env.DEEPGRAM_API_KEY || '').trim()
+  const elevenlabsApiKey = (process.env.ELEVENLABS_API_KEY || '').trim()
+
+  return {
+    port,
+    serverRoot,
+    dataDir: resolve(serverRoot, 'data'),
+    dbPath: process.env.COVE_DB_PATH || resolve(serverRoot, 'data', 'cove.sqlite'),
+    publicApiUrl: (process.env.PUBLIC_API_URL || `http://localhost:${port}`).replace(/\/+$/, ''),
+    storageSecret: process.env.STORAGE_SIGNING_SECRET || livekitApiSecret || 'cove-local-dev-secret',
+    openrouter: {
+      enabled: Boolean(openrouterApiKey),
+      apiKey: openrouterApiKey,
+      baseUrl: (process.env.OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1').replace(/\/+$/, ''),
+      model: process.env.OPENROUTER_MODEL || 'openai/gpt-4o-mini',
+    },
+    livekit: {
+      enabled: Boolean(livekitUrl && livekitApiKey && livekitApiSecret),
+      voiceAgentReady: Boolean(
+        livekitUrl && livekitApiKey && livekitApiSecret && openrouterApiKey && deepgramApiKey && elevenlabsApiKey
+      ),
+      url: livekitUrl,
+      apiKey: livekitApiKey,
+      apiSecret: livekitApiSecret,
+      agentName: process.env.LIVEKIT_AGENT_NAME || 'cove-interviewer',
+    },
+    deepgram: {
+      enabled: Boolean(deepgramApiKey),
+      apiKey: deepgramApiKey,
+    },
+    elevenlabs: {
+      enabled: Boolean(elevenlabsApiKey),
+      apiKey: elevenlabsApiKey,
+      voiceId: (process.env.ELEVENLABS_VOICE_ID || '').trim(),
+    },
+    spaces: parseSpacesConfig(),
+    google: {
+      enabled: Boolean((process.env.GOOGLE_CLIENT_ID || '').trim() && (process.env.GOOGLE_CLIENT_SECRET || '').trim()),
+      clientId: (process.env.GOOGLE_CLIENT_ID || '').trim(),
+      clientSecret: (process.env.GOOGLE_CLIENT_SECRET || '').trim(),
+      redirectUri: (process.env.GOOGLE_REDIRECT_URI || `http://localhost:${port}/api/auth/google/callback`).trim(),
+    },
+    linkedin: {
+      enabled: Boolean((process.env.LINKEDIN_CLIENT_ID || '').trim() && (process.env.LINKEDIN_CLIENT_SECRET || '').trim()),
+      clientId: (process.env.LINKEDIN_CLIENT_ID || '').trim(),
+      clientSecret: (process.env.LINKEDIN_CLIENT_SECRET || '').trim(),
+      redirectUri: (process.env.LINKEDIN_REDIRECT_URI || `http://localhost:${port}/api/auth/linkedin/callback`).trim(),
+    },
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "name": "cove-workspace",
+  "private": true,
+  "scripts": {
+    "dev:server": "npm --prefix server run dev",
+    "dev:agent": "npm --prefix server run agent:dev",
+    "dev:web": "npm --prefix cove-react/cove-react run dev",
+    "build:web": "npm --prefix cove-react/cove-react run build",
+    "test:server": "npm --prefix server test"
+  }
+}
